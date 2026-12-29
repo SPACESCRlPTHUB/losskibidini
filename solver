@@ -1,0 +1,238 @@
+--!nocheck
+-- Royale High (Campus 4) - Card Captcha auto-solver  [STANDALONE]
+-- Drop this in Real's AutoExec folder (or run it directly) so it survives rejoins.
+--
+-- How it works: reads the pixels of the target card (Top.Card) and the baked
+-- 15-card grid (Bottom.buttonsimage) via AssetService:CreateEditableImageAsync +
+-- ReadPixelsBuffer, maps each button to its region of the grid image by position,
+-- compares a 10x10 averaged-RGB feature, and fires CaptchaRemote.CaptchaAttempt
+-- with the best-matching button number.
+--
+-- SAFETY: failing this captcha escalates lockouts up to a PERMANENT account ban.
+-- The solver only auto-fires when the best match is clearly separated from the
+-- runner-up (distance ratio >= CONFIDENCE_RATIO). Ambiguous = it does NOT fire and
+-- leaves the choice to you.
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local AssetService      = game:GetService("AssetService")
+
+local LP = Players.LocalPlayer
+
+-- ----- tunables ---------------------------------------------------------------
+local GRID             = 10      -- feature resolution (GRID x GRID averaged RGB cells)
+local CONFIDENCE_RATIO = 2.0     -- runner-up distance must be >= this * best distance
+local ABS_MAX_BEST     = 900000  -- if even the best match is worse than this, treat as unsure
+local SOLVE_DELAY      = 12      -- seconds to wait before firing, so it looks manual
+local SOLVE_JITTER     = 1.5     -- +/- random seconds added to SOLVE_DELAY
+-- ------------------------------------------------------------------------------
+
+local function log(...) print("[CaptchaSolver]", ...) end
+
+-- ----- pixel feature helpers --------------------------------------------------
+
+local function featureFromBuffer(buf, bw, bh, x0, y0, rw, rh)
+	local feat = table.create(GRID * GRID * 3, 0)
+	local k = 1
+	for gy = 0, GRID - 1 do
+		for gx = 0, GRID - 1 do
+			local cx = x0 + (gx + 0.5) / GRID * rw
+			local cy = y0 + (gy + 0.5) / GRID * rh
+			local sr, sg, sb, n = 0, 0, 0, 0
+			for oy = -1, 1 do
+				for ox = -1, 1 do
+					local px = math.clamp(math.floor(cx + ox), 0, bw - 1)
+					local py = math.clamp(math.floor(cy + oy), 0, bh - 1)
+					local idx = (py * bw + px) * 4
+					local a = buffer.readu8(buf, idx + 3)
+					if a >= 128 then
+						sr = sr + buffer.readu8(buf, idx)
+						sg = sg + buffer.readu8(buf, idx + 1)
+						sb = sb + buffer.readu8(buf, idx + 2)
+						n = n + 1
+					end
+				end
+			end
+			if n == 0 then n = 1 end
+			feat[k] = sr / n; feat[k + 1] = sg / n; feat[k + 2] = sb / n
+			k = k + 3
+		end
+	end
+	return feat
+end
+
+local function dist(a, b)
+	local s = 0
+	for i = 1, #a do local d = a[i] - b[i]; s = s + d * d end
+	return s
+end
+
+local function editableFromUri(uri)
+	for attempt = 1, 3 do
+		local ok, ei = pcall(function()
+			return AssetService:CreateEditableImageAsync(Content.fromUri(uri))
+		end)
+		if ok and ei then return ei end
+		task.wait(0.4 * attempt)
+	end
+	return nil
+end
+
+-- ----- core solve -------------------------------------------------------------
+
+-- returns bestName (string) or nil, plus a details table
+local function computeBest()
+	local screen = LP:FindFirstChild("PlayerGui")
+	local cap = screen and screen:FindFirstChild("CardCaptchaGame")
+	local g = cap and cap:FindFirstChild("CaptchaGame")
+	if not g then return nil, { reason = "no captcha gui" } end
+
+	local img = g.Bottom:FindFirstChild("buttonsimage")
+	local cardLabel = g.Top:FindFirstChild("Card")
+	local buttonsFolder = g.Bottom:FindFirstChild("Buttons")
+	if not (img and cardLabel and buttonsFolder) then
+		return nil, { reason = "missing gui parts" }
+	end
+
+	local cardUri = cardLabel.Image
+	local gridIdStr = tostring(img.Image):match("%d+")
+	if not cardUri or cardUri == "" or not gridIdStr then
+		return nil, { reason = "images not set yet" }
+	end
+
+	local cardEI = editableFromUri(cardUri)
+	local gridEI = editableFromUri("rbxassetid://" .. gridIdStr)
+	if not (cardEI and gridEI) then
+		return nil, { reason = "editable image load failed" }
+	end
+
+	local cw, ch = cardEI.Size.X, cardEI.Size.Y
+	local gw, gh = gridEI.Size.X, gridEI.Size.Y
+	local cardBuf = cardEI:ReadPixelsBuffer(Vector2.zero, cardEI.Size)
+	local gridBuf = gridEI:ReadPixelsBuffer(Vector2.zero, gridEI.Size)
+
+	local cardFeat = featureFromBuffer(cardBuf, cw, ch, 0, 0, cw, ch)
+
+	local ipos, isize = img.AbsolutePosition, img.AbsoluteSize
+	if isize.X <= 0 or isize.Y <= 0 then
+		return nil, { reason = "grid not laid out" }
+	end
+
+	local results = {}
+	for _, b in ipairs(buttonsFolder:GetChildren()) do
+		if b:IsA("GuiButton") then
+			local relx = (b.AbsolutePosition.X - ipos.X) / isize.X
+			local rely = (b.AbsolutePosition.Y - ipos.Y) / isize.Y
+			local fw = b.AbsoluteSize.X / isize.X
+			local fh = b.AbsoluteSize.Y / isize.Y
+			local f = featureFromBuffer(gridBuf, gw, gh, relx * gw, rely * gh, fw * gw, fh * gh)
+			table.insert(results, { name = b.Name, d = dist(cardFeat, f) })
+		end
+	end
+	if #results < 2 then return nil, { reason = "too few buttons" } end
+	table.sort(results, function(a, b) return a.d < b.d end)
+
+	local best, second = results[1], results[2]
+	local ratio = (best.d > 0) and (second.d / best.d) or math.huge
+	local details = {
+		best = best.name, bestD = best.d,
+		second = second.name, secondD = second.d, ratio = ratio,
+	}
+
+	if best.d > ABS_MAX_BEST then
+		details.reason = "best match too weak"
+		return nil, details
+	end
+	if ratio < CONFIDENCE_RATIO then
+		details.reason = "ambiguous (low separation)"
+		return nil, details
+	end
+	return best.name, details
+end
+
+-- ----- firing + orchestration -------------------------------------------------
+
+local CaptchaRemote  = ReplicatedStorage:WaitForChild("CaptchaRemote")
+local SetupCaptcha   = CaptchaRemote:WaitForChild("SetupCaptcha")
+local CaptchaAttempt = CaptchaRemote:WaitForChild("CaptchaAttempt")
+
+local solving = false
+
+local function solveOnce()
+	if solving then return end
+	solving = true
+	local ok, err = pcall(function()
+		local name, details = computeBest()
+		if name then
+			local wait_s = SOLVE_DELAY + (math.random() * 2 - 1) * SOLVE_JITTER
+			log(string.format("pick button %s (d=%.0f, 2nd %s d=%.0f, ratio=%.2f) -> firing in %.1fs",
+				details.best, details.bestD, details.second, details.secondD, details.ratio, wait_s))
+			task.wait(wait_s)
+			-- make sure the captcha is still open (not solved/closed meanwhile)
+			local screen = LP:FindFirstChild("PlayerGui")
+			local cap = screen and screen:FindFirstChild("CardCaptchaGame")
+			local g = cap and cap:FindFirstChild("CaptchaGame")
+			if not (g and g.Visible) then
+				log("captcha no longer open - skipping fire")
+				return
+			end
+			CaptchaAttempt:FireServer(tonumber(name))
+		else
+			log("NOT firing:", details.reason or "?",
+				details.best and ("best=" .. tostring(details.best) ..
+					" ratio=" .. string.format("%.2f", details.ratio or 0)) or "")
+		end
+	end)
+	solving = false
+	if not ok then log("solve error:", err) end
+end
+
+-- waits until the captcha window is visible and images are set, then solves
+local function solveWhenReady()
+	task.spawn(function()
+		local t0 = tick()
+		while tick() - t0 < 20 do
+			local screen = LP:FindFirstChild("PlayerGui")
+			local cap = screen and screen:FindFirstChild("CardCaptchaGame")
+			local g = cap and cap:FindFirstChild("CaptchaGame")
+			if g and g.Visible and g.Bottom.buttonsimage.Image ~= ""
+				and g.Top.Card.Image ~= "" and g.Bottom.buttonsimage.AbsoluteSize.X > 0 then
+				task.wait(0.15)
+				solveOnce()
+				return
+			end
+			task.wait(0.1)
+		end
+		log("captcha did not become ready within 20s")
+	end)
+end
+
+-- new captcha pushed by the server
+SetupCaptcha.OnClientEvent:Connect(function()
+	log("SetupCaptcha received")
+	solveWhenReady()
+end)
+
+-- server reply: arg1 == false means wrong (a fresh card is set); re-solve after the
+-- client's own 1s re-arm delay. arg1 truthy means solved.
+CaptchaAttempt.OnClientEvent:Connect(function(success)
+	if success then
+		log("captcha solved")
+	else
+		log("attempt failed - re-solving")
+		task.delay(1.2, solveOnce)
+	end
+end)
+
+-- if a captcha is already on screen when this loads, handle it now
+do
+	local screen = LP:FindFirstChild("PlayerGui")
+	local cap = screen and screen:FindFirstChild("CardCaptchaGame")
+	local g = cap and cap:FindFirstChild("CaptchaGame")
+	if g and g.Visible then
+		log("captcha already open - solving")
+		solveWhenReady()
+	end
+end
+
+log("armed. Waiting for captchas. (confidence ratio >= " .. CONFIDENCE_RATIO .. ")")
